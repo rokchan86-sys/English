@@ -92,6 +92,13 @@
   .seg button.on{background:var(--accent);color:#1a1208}
   a.link{color:var(--blue);text-decoration:none}
   .small{font-size:12px}
+  .sline{padding:10px 12px;border-radius:12px;border:1px solid var(--line);margin:8px 0;cursor:pointer;transition:.15s}
+  .sline:hover{border-color:var(--accent)}
+  .sline.cur{border-color:var(--accent);background:rgba(255,120,73,.12);box-shadow:0 4px 14px rgba(255,120,73,.18)}
+  .spk{display:inline-block;min-width:23px;height:23px;line-height:23px;text-align:center;border-radius:6px;font-size:12px;font-weight:800;margin-right:8px;vertical-align:middle}
+  .spk.A{background:rgba(88,166,255,.22);color:#79c0ff}
+  .spk.B{background:rgba(255,120,73,.22);color:#ffb088}
+  .spk.C{background:rgba(63,185,80,.22);color:#7ee787}
   @media(max-width:560px){h1{font-size:20px}.big{font-size:28px}}
 
   @supports(padding:max(0px)){
@@ -735,6 +742,36 @@ function speak(text){
   if(eng==="eleven"){speakEleven(text).catch(e=>{setTtsStatus('<span class="no">❌ ElevenLabs: '+esc(String(e.message||e))+'</span>');toast("ElevenLabs 실패 → 기본음성");webSpeak(text);});return;}
   webSpeak(text);
 }
+/* 쉐도잉용: 재생이 끝나면 resolve 되는 비동기 버전 */
+function playUrlAsync(url){return new Promise(res=>{try{if(curAudio)curAudio.pause();}catch(e){} curAudio=new Audio(url); curAudio.playbackRate=Math.max(0.5,Math.min(1.5,S.rate||0.95)); curAudio.onended=res; curAudio.onerror=()=>res(); curAudio.play().catch(()=>res());});}
+async function cloudUrl(text){
+  const eng=S.ttsEngine;
+  if(eng==="openai"){
+    const key=ttsKey("openai"); if(!key)throw new Error("no key");
+    const useInstr=(S.openaiModel==="gpt-4o-mini-tts"&&S.openaiInstr);
+    const ck="oai|"+S.openaiVoice+"|"+S.openaiModel+"|"+(useInstr?S.openaiInstr:"")+"|"+text;
+    if(audioCache[ck])return audioCache[ck];
+    const body={model:S.openaiModel,voice:S.openaiVoice,input:text}; if(useInstr)body.instructions=S.openaiInstr;
+    const r=await fetch("https://api.openai.com/v1/audio/speech",{method:"POST",headers:{"Authorization":"Bearer "+key,"content-type":"application/json"},body:JSON.stringify(body)});
+    if(!r.ok)throw new Error("OpenAI "+r.status);
+    const u=URL.createObjectURL(await r.blob()); audioCache[ck]=u; return u;
+  }
+  if(eng==="eleven"){
+    const key=ttsKey("eleven"); if(!key)throw new Error("no key");
+    const ck="el|"+S.elevenVoice+"|"+S.elevenModel+"|"+text;
+    if(audioCache[ck])return audioCache[ck];
+    const r=await fetch("https://api.elevenlabs.io/v1/text-to-speech/"+S.elevenVoice,{method:"POST",headers:{"xi-api-key":key,"content-type":"application/json"},body:JSON.stringify({text:text,model_id:S.elevenModel})});
+    if(!r.ok)throw new Error("ElevenLabs "+r.status);
+    const u=URL.createObjectURL(await r.blob()); audioCache[ck]=u; return u;
+  }
+  throw new Error("web");
+}
+function webSpeakAsync(text){return new Promise(res=>{if(!('speechSynthesis' in window))return res();speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);const v=voices.find(v=>v.name===S.voiceName)||enVoices()[0];if(v){u.voice=v;u.lang=v.lang;}else u.lang='en-US';u.rate=S.rate||0.9;u.onend=res;u.onerror=res;speechSynthesis.speak(u);});}
+async function speakAsync(text){
+  const eng=S.ttsEngine||"web";
+  if(eng==="web")return webSpeakAsync(text);
+  try{const url=await cloudUrl(text);return await playUrlAsync(url);}catch(e){return webSpeakAsync(text);}
+}
 const SAMPLE="Hey, how was your weekend? Let's grab a coffee and catch up.";
 window.engPreview=()=>speak(SAMPLE);
 window.testTts=async()=>{
@@ -895,14 +932,14 @@ async function callHaiku(apiKey,phrase,ko,sentence){
 }
 
 /* ---------- 탭 ---------- */
-const TABS=[["dash","📊 대시보드"],["deep","🔨 정복"],["phrasal","🧩 동사구"],["quiz","🎯 퀴즈"],["instant","🇰🇷→🇺🇸 즉답"],["wrong","📕 오답노트"]];
+const TABS=[["dash","📊 대시보드"],["deep","🔨 정복"],["phrasal","🧩 동사구"],["quiz","🎯 퀴즈"],["shadow","🎤 쉐도잉"],["instant","🇰🇷→🇺🇸 즉답"],["wrong","📕 오답노트"]];
 let cur="dash";
 let settingsBack="deep";
 function renderTabs(){
   $("#tabs").innerHTML=TABS.map(([k,l])=>`<div class="tab ${k===cur?'on':''}" onclick="go('${k}')">${l}</div>`).join("")
     +`<div class="tab ${cur==='settings'?'on':''}" onclick="go('settings')" title="설정">⚙️</div>`;
 }
-function go(k){if(k==='settings'&&cur!=='settings')settingsBack=cur;cur=k;renderTabs();render();window.scrollTo(0,0);}
+function go(k){if(k!=='shadow'&&typeof stopShadowSilent==='function')stopShadowSilent();if(k==='settings'&&cur!=='settings')settingsBack=cur;cur=k;renderTabs();render();window.scrollTo(0,0);}
 window.go=go;window.speak=speak;
 
 /* ============================================================
@@ -1718,6 +1755,458 @@ function finishInstant(){
 }
 
 /* ============================================================
+   🎤 쉐도잉 — 일상 대화 스크립트
+   ============================================================ */
+const SCENES=[
+{id:"morning",emoji:"🌅",title:"아침 루틴",desc:"집에서의 아침",dialogs:[
+ {t:"룸메이트와 아침",lines:[
+  {s:"A",en:"Morning! Did you sleep okay?",ko:"좋은 아침! 잘 잤어?"},
+  {s:"B",en:"Not really. I kept hitting the snooze button.",ko:"별로. 계속 알람 미뤘어."},
+  {s:"A",en:"Same here. I'm still half asleep.",ko:"나도. 아직 비몽사몽이야."},
+  {s:"B",en:"Is there any coffee left?",ko:"커피 남은 거 있어?"},
+  {s:"A",en:"Yeah, I just made a fresh pot.",ko:"응, 방금 새로 내렸어."},
+  {s:"B",en:"You're a lifesaver.",ko:"너 완전 생명의 은인이야."},
+  {s:"A",en:"What time do you have to leave?",ko:"몇 시에 나가야 해?"},
+  {s:"B",en:"Around eight. I'd better hurry up.",ko:"8시쯤. 서둘러야겠다."},
+  {s:"A",en:"Don't forget your umbrella. It's supposed to rain.",ko:"우산 챙겨. 비 온대."},
+  {s:"B",en:"Good call. See you tonight!",ko:"잘 챙겨주네. 저녁에 봐!"},
+ ]},
+ {t:"늦잠 깨우기",lines:[
+  {s:"A",en:"Wake up! You're going to be late.",ko:"일어나! 늦겠어."},
+  {s:"B",en:"Five more minutes, please.",ko:"5분만 더."},
+  {s:"A",en:"You said that twenty minutes ago.",ko:"20분 전에도 그랬잖아."},
+  {s:"B",en:"Ugh, I really don't want to get up.",ko:"으, 진짜 일어나기 싫어."},
+  {s:"A",en:"Come on, your breakfast is getting cold.",ko:"얼른, 아침 식어."},
+  {s:"B",en:"Okay, okay, I'm getting up.",ko:"알았어, 일어날게."},
+  {s:"A",en:"Did you set an alarm for tonight's class?",ko:"오늘 저녁 수업 알람 맞췄어?"},
+  {s:"B",en:"Good reminder. Let me do it now.",ko:"알려줘서 고마워. 지금 할게."},
+  {s:"A",en:"And take a shower, you smell like the gym.",ko:"샤워도 해, 헬스장 냄새나."},
+  {s:"B",en:"Wow, thanks for the honesty.",ko:"와, 솔직하기도 하셔라."},
+ ]},
+ {t:"출근 준비 점검",lines:[
+  {s:"A",en:"Have you seen my keys?",ko:"내 열쇠 봤어?"},
+  {s:"B",en:"They're on the kitchen counter.",ko:"부엌 조리대 위에 있어."},
+  {s:"A",en:"Oh, found them. What about my charger?",ko:"아, 찾았다. 충전기는?"},
+  {s:"B",en:"Check your bag, you packed it last night.",ko:"가방 봐, 어젯밤에 넣었잖아."},
+  {s:"A",en:"Right. Do I look okay for the interview?",ko:"맞다. 면접 가기에 나 괜찮아 보여?"},
+  {s:"B",en:"You look great. Just straighten your tie.",ko:"좋아 보여. 넥타이만 바로 해."},
+  {s:"A",en:"Thanks. Wish me luck.",ko:"고마워. 행운을 빌어줘."},
+  {s:"B",en:"You'll do great. Knock 'em dead.",ko:"잘할 거야. 끝내주게 하고 와."},
+  {s:"A",en:"I'll text you how it goes.",ko:"어떻게 됐는지 문자할게."},
+  {s:"B",en:"Please do. Now go, you don't want to be late.",ko:"꼭 해. 이제 가, 늦으면 안 되잖아."},
+ ]},
+]},
+{id:"friends",emoji:"🧑‍🤝‍🧑",title:"친구와 시간",desc:"근황·계획·고민",dialogs:[
+ {t:"오랜만에 근황",lines:[
+  {s:"A",en:"Hey! It's been forever. How have you been?",ko:"야! 진짜 오랜만이다. 어떻게 지냈어?"},
+  {s:"B",en:"Pretty good, just busy with work. You?",ko:"그럭저럭, 일 때문에 바빴어. 넌?"},
+  {s:"A",en:"Same old, same old.",ko:"늘 똑같지 뭐."},
+  {s:"B",en:"We should hang out more often.",ko:"우리 좀 더 자주 보자."},
+  {s:"A",en:"Definitely. What have you been up to lately?",ko:"완전. 요즘 뭐 하고 지내?"},
+  {s:"B",en:"I started going to the gym, believe it or not.",ko:"믿기지 않겠지만 헬스 시작했어."},
+  {s:"A",en:"No way! Good for you.",ko:"헐 대박! 잘됐다."},
+  {s:"B",en:"Yeah, I'm trying to get in shape.",ko:"응, 몸 좀 만들어보려고."},
+  {s:"A",en:"Let's grab dinner sometime and catch up properly.",ko:"언제 저녁 먹으면서 제대로 얘기하자."},
+  {s:"B",en:"Sounds great. I'll text you.",ko:"좋아. 내가 문자할게."},
+ ]},
+ {t:"주말 계획",lines:[
+  {s:"A",en:"Got any plans this weekend?",ko:"이번 주말에 계획 있어?"},
+  {s:"B",en:"Not really. I might just stay in.",ko:"딱히. 그냥 집에 있을까 봐."},
+  {s:"A",en:"Want to come over and watch a movie?",ko:"우리 집 와서 영화 볼래?"},
+  {s:"B",en:"Sure, what did you have in mind?",ko:"좋아, 뭐 생각해둔 거 있어?"},
+  {s:"A",en:"There's a new thriller everyone's talking about.",ko:"다들 얘기하는 새 스릴러 있어."},
+  {s:"B",en:"I'm in. Should I bring anything?",ko:"콜. 뭐 가져갈까?"},
+  {s:"A",en:"Just bring yourself. I'll order pizza.",ko:"몸만 와. 피자 시킬게."},
+  {s:"B",en:"Sounds perfect. What time?",ko:"완벽해. 몇 시?"},
+  {s:"A",en:"Come around seven.",ko:"7시쯤 와."},
+  {s:"B",en:"See you then!",ko:"그때 봐!"},
+ ]},
+ {t:"고민 들어주기",lines:[
+  {s:"A",en:"You seem a little down. Everything okay?",ko:"좀 기운 없어 보여. 괜찮아?"},
+  {s:"B",en:"Honestly, work has been really stressful.",ko:"솔직히 요즘 일이 너무 스트레스야."},
+  {s:"A",en:"I'm sorry to hear that. Want to talk about it?",ko:"저런. 얘기하고 싶어?"},
+  {s:"B",en:"My boss keeps piling on more work.",ko:"상사가 자꾸 일을 더 떠넘겨."},
+  {s:"A",en:"That sounds exhausting. Have you said anything?",ko:"진 빠지겠다. 얘기는 해봤어?"},
+  {s:"B",en:"Not yet. I don't want to make it worse.",ko:"아직. 더 나빠질까 봐."},
+  {s:"A",en:"You should set some boundaries.",ko:"선을 좀 그어야 해."},
+  {s:"B",en:"You're right. I need to speak up.",ko:"맞아. 목소리를 내야겠어."},
+  {s:"A",en:"Let me know if you need anything.",ko:"필요한 거 있으면 말해."},
+  {s:"B",en:"Thanks. It means a lot.",ko:"고마워. 정말 힘이 된다."},
+ ]},
+]},
+{id:"gym",emoji:"🏋️",title:"헬스장",desc:"기구·트레이너·잡담",dialogs:[
+ {t:"기구 양보",lines:[
+  {s:"A",en:"Excuse me, are you using this machine?",ko:"저기요, 이 기구 쓰고 계세요?"},
+  {s:"B",en:"Almost done. I've got one set left.",ko:"거의 끝났어요. 한 세트 남았어요."},
+  {s:"A",en:"No rush, take your time.",ko:"안 급해요, 천천히 하세요."},
+  {s:"B",en:"Thanks. You can jump in after this.",ko:"고마워요. 이거 끝나면 쓰세요."},
+  {s:"A",en:"Cool. How many reps do you usually do?",ko:"좋아요. 보통 몇 회 하세요?"},
+  {s:"B",en:"About twelve, three sets.",ko:"12회씩 세 세트요."},
+  {s:"A",en:"Nice. I'm trying to build up my strength.",ko:"좋네요. 저는 근력 키우는 중이에요."},
+  {s:"B",en:"Just don't overdo it on your first day.",ko:"첫날부터 무리하진 마세요."},
+  {s:"A",en:"Good point. I'm pretty sore already.",ko:"맞아요. 벌써 좀 뻐근해요."},
+  {s:"B",en:"Make sure you stretch afterward.",ko:"끝나고 꼭 스트레칭하세요."},
+ ]},
+ {t:"트레이너 상담",lines:[
+  {s:"A",en:"Hi, I just signed up. Where do I start?",ko:"안녕하세요, 방금 등록했어요. 뭐부터 할까요?"},
+  {s:"B",en:"Let's figure out your goals first.",ko:"먼저 목표부터 정해봐요."},
+  {s:"A",en:"I mainly want to lose some weight.",ko:"주로 살을 좀 빼고 싶어요."},
+  {s:"B",en:"Got it. We'll mix cardio and weights.",ko:"알겠어요. 유산소랑 웨이트를 섞을게요."},
+  {s:"A",en:"How often should I come?",ko:"얼마나 자주 와야 해요?"},
+  {s:"B",en:"Three or four times a week is a good start.",ko:"주 3~4회면 시작으로 좋아요."},
+  {s:"A",en:"Should I be worried about getting too bulky?",ko:"너무 우락부락해질까 걱정인데요?"},
+  {s:"B",en:"Don't worry, that takes years.",ko:"걱정 마요, 그건 수년 걸려요."},
+  {s:"A",en:"Good to know. Can you show me the machines?",ko:"다행이네요. 기구 좀 알려주실래요?"},
+  {s:"B",en:"Of course. Follow me.",ko:"그럼요. 따라오세요."},
+ ]},
+ {t:"락커룸 잡담",lines:[
+  {s:"A",en:"Man, that workout wiped me out.",ko:"와, 이번 운동 진 다 빠졌어."},
+  {s:"B",en:"Tell me about it. Leg day is brutal.",ko:"내 말이. 하체 하는 날은 끔찍해."},
+  {s:"A",en:"I can barely walk to my car.",ko:"차까지 걸어가기도 힘들어."},
+  {s:"B",en:"You'll feel it even more tomorrow.",ko:"내일은 더 아플걸."},
+  {s:"A",en:"Great, something to look forward to.",ko:"좋네, 기대되는 거 생겼다."},
+  {s:"B",en:"Did you try the new protein shakes?",ko:"새 단백질 셰이크 먹어봤어?"},
+  {s:"A",en:"Not yet. Are they any good?",ko:"아직. 괜찮아?"},
+  {s:"B",en:"The chocolate one's pretty solid.",ko:"초코맛 꽤 괜찮아."},
+  {s:"A",en:"I'll grab one on my way out.",ko:"나가는 길에 하나 사야겠다."},
+  {s:"B",en:"See you next time. Keep it up.",ko:"다음에 봐. 계속 화이팅."},
+ ]},
+]},
+{id:"cafe",emoji:"☕",title:"커피숍",desc:"주문·자리·문제 해결",dialogs:[
+ {t:"주문하기",lines:[
+  {s:"A",en:"Hi, what can I get for you?",ko:"안녕하세요, 뭐 드릴까요?"},
+  {s:"B",en:"Can I get a medium iced latte, please?",ko:"미디엄 아이스 라떼 한 잔 주세요."},
+  {s:"A",en:"Sure. Anything else?",ko:"네. 더 필요하신 거 있으세요?"},
+  {s:"B",en:"Could I also get a blueberry muffin?",ko:"블루베리 머핀도 하나 주세요."},
+  {s:"A",en:"For here or to go?",ko:"드시고 가세요, 가져가세요?"},
+  {s:"B",en:"To go, please.",ko:"가져갈게요."},
+  {s:"A",en:"That'll be seven fifty.",ko:"7달러 50센트입니다."},
+  {s:"B",en:"Here you go. Can I pay by card?",ko:"여기요. 카드로 돼요?"},
+  {s:"A",en:"Of course. What's the name for the order?",ko:"그럼요. 주문하실 성함이?"},
+  {s:"B",en:"It's Chan. Thanks a lot!",ko:"찬이요. 감사합니다!"},
+ ]},
+ {t:"자리·와이파이",lines:[
+  {s:"A",en:"Excuse me, is this seat taken?",ko:"저기요, 이 자리 주인 있나요?"},
+  {s:"B",en:"No, go ahead.",ko:"아니요, 앉으세요."},
+  {s:"A",en:"Thanks. Do you know the wifi password?",ko:"고마워요. 와이파이 비번 아세요?"},
+  {s:"B",en:"It's on the receipt, at the bottom.",ko:"영수증 맨 아래에 있어요."},
+  {s:"A",en:"Oh, found it. Is it usually this busy?",ko:"아, 찾았다. 평소에도 이렇게 붐벼요?"},
+  {s:"B",en:"Mornings are crazy, but it calms down later.",ko:"아침엔 정신없는데 나중엔 한산해져요."},
+  {s:"A",en:"Good to know. I'm trying to get some work done.",ko:"좋네요. 일 좀 하려고요."},
+  {s:"B",en:"Then you'll want a spot near an outlet.",ko:"그럼 콘센트 근처 자리가 좋아요."},
+  {s:"A",en:"Smart. Thanks for the tip.",ko:"좋은 생각이에요. 팁 고마워요."},
+  {s:"B",en:"No problem. Enjoy your coffee.",ko:"별말씀을요. 맛있게 드세요."},
+ ]},
+ {t:"주문이 잘못 나옴",lines:[
+  {s:"A",en:"Sorry, I think this is the wrong order.",ko:"죄송한데 주문이 잘못 나온 것 같아요."},
+  {s:"B",en:"Oh, my apologies. What did you order?",ko:"아, 죄송합니다. 뭘 주문하셨죠?"},
+  {s:"A",en:"An oat milk latte, but this tastes like regular milk.",ko:"오트밀크 라떼인데 이건 일반 우유 맛이에요."},
+  {s:"B",en:"You're right, let me remake it.",ko:"맞네요, 다시 만들어 드릴게요."},
+  {s:"A",en:"Thank you. No rush.",ko:"감사해요. 안 급해요."},
+  {s:"B",en:"It'll just be a minute.",ko:"금방 됩니다."},
+  {s:"A",en:"I really appreciate it.",ko:"정말 감사합니다."},
+  {s:"B",en:"Here you go, sorry about the mix-up.",ko:"여기요, 혼동 드려 죄송해요."},
+  {s:"A",en:"No worries, it happens.",ko:"괜찮아요, 그럴 수 있죠."},
+  {s:"B",en:"Have a great day.",ko:"좋은 하루 보내세요."},
+ ]},
+]},
+{id:"playground",emoji:"🛝",title:"어린이 놀이터",desc:"아이·다른 부모와",dialogs:[
+ {t:"놀이터에서",lines:[
+  {s:"A",en:"Be careful on the slide, okay?",ko:"미끄럼틀에서 조심해, 알았지?"},
+  {s:"C",en:"Look at me, Daddy!",ko:"아빠, 나 좀 봐!"},
+  {s:"A",en:"Wow, you're so high up! Hold on tight.",ko:"와, 엄청 높다! 꽉 잡아."},
+  {s:"B",en:"How old is your little one?",ko:"아이가 몇 살이에요?"},
+  {s:"A",en:"He just turned four. And yours?",ko:"이제 막 네 살이요. 댁은요?"},
+  {s:"B",en:"She's three. They seem to get along.",ko:"세 살이에요. 둘이 잘 노네요."},
+  {s:"A",en:"Yeah, kids make friends so fast.",ko:"그러게요, 애들은 금방 친해져요."},
+  {s:"C",en:"Can I go on the swings now?",ko:"나 이제 그네 타도 돼?"},
+  {s:"A",en:"Sure, but wait your turn.",ko:"그래, 근데 차례 기다려."},
+  {s:"B",en:"It was nice talking to you.",ko:"얘기 즐거웠어요."},
+ ]},
+ {t:"우는 아이 달래기",lines:[
+  {s:"A",en:"Why are you crying, sweetie?",ko:"왜 울어, 아가?"},
+  {s:"C",en:"That boy took my ball!",ko:"저 애가 내 공 가져갔어!"},
+  {s:"A",en:"Let's go ask for it back nicely.",ko:"가서 공손하게 돌려달라고 하자."},
+  {s:"C",en:"But I want it now!",ko:"근데 지금 갖고 싶단 말이야!"},
+  {s:"A",en:"I know, but we use our words, remember?",ko:"알아, 근데 말로 하는 거야, 그치?"},
+  {s:"C",en:"Can you come with me?",ko:"같이 가줄 수 있어?"},
+  {s:"A",en:"Of course. I'm right here.",ko:"당연하지. 바로 옆에 있을게."},
+  {s:"C",en:"Okay... let's go.",ko:"알았어... 가자."},
+  {s:"A",en:"Good job being brave.",ko:"용감하게 잘했어."},
+  {s:"C",en:"Can I have ice cream after?",ko:"끝나고 아이스크림 먹어도 돼?"},
+ ]},
+ {t:"다른 부모와 대화",lines:[
+  {s:"A",en:"Does your daughter go to daycare around here?",ko:"따님 이 근처 어린이집 다녀요?"},
+  {s:"B",en:"Yes, the one on Maple Street.",ko:"네, 메이플 가에 있는 데요."},
+  {s:"A",en:"Oh, we've been thinking about that one.",ko:"아, 저희도 거기 생각 중이었어요."},
+  {s:"B",en:"We really like it. The teachers are great.",ko:"정말 만족해요. 선생님들이 좋으세요."},
+  {s:"A",en:"That's reassuring. Is it hard to get a spot?",ko:"안심되네요. 자리 잡기 어려워요?"},
+  {s:"B",en:"There can be a waitlist, so apply early.",ko:"대기가 있을 수 있어서 일찍 신청하세요."},
+  {s:"A",en:"Thanks for the heads up.",ko:"미리 알려줘서 고마워요."},
+  {s:"B",en:"No problem. Feel free to ask me anything.",ko:"별말씀을요. 뭐든 물어보세요."},
+  {s:"A",en:"I might take you up on that.",ko:"그 말씀 정말 들을지도 몰라요."},
+  {s:"B",en:"Anytime. We parents have to stick together.",ko:"언제든요. 부모끼리 뭉쳐야죠."},
+ ]},
+]},
+{id:"market",emoji:"🛒",title:"슈퍼마켓",desc:"장보기·문의·계산",dialogs:[
+ {t:"같이 장보기",lines:[
+  {s:"A",en:"Do we need anything else from here?",ko:"여기서 더 살 거 있어?"},
+  {s:"B",en:"Just milk and some eggs.",ko:"우유랑 계란만."},
+  {s:"A",en:"Where can I find the dairy section?",ko:"유제품 코너가 어디지?"},
+  {s:"B",en:"I think it's in the back, on the left.",ko:"뒤쪽 왼편에 있을걸."},
+  {s:"A",en:"Excuse me, are these on sale?",ko:"저기요, 이거 세일 중인가요?"},
+  {s:"C",en:"Yes, it's buy one get one free.",ko:"네, 1+1이에요."},
+  {s:"A",en:"Oh nice, let's grab two then.",ko:"오 좋네, 그럼 두 개 담자."},
+  {s:"B",en:"We're almost out of coffee too.",ko:"커피도 거의 다 떨어졌어."},
+  {s:"A",en:"Good catch. Let's head to the checkout.",ko:"잘 챙겼네. 계산대로 가자."},
+  {s:"B",en:"Did you bring the reusable bags?",ko:"장바구니 챙겼어?"},
+ ]},
+ {t:"직원에게 묻기",lines:[
+  {s:"A",en:"Excuse me, where's the bread aisle?",ko:"저기요, 빵 코너가 어디예요?"},
+  {s:"B",en:"Aisle six, next to the bakery.",ko:"6번 통로, 베이커리 옆이에요."},
+  {s:"A",en:"And do you carry almond milk?",ko:"아몬드 우유도 파나요?"},
+  {s:"B",en:"Yes, it's in the dairy section on the left.",ko:"네, 유제품 코너 왼쪽에 있어요."},
+  {s:"A",en:"Great. Are you out of the large eggs?",ko:"좋아요. 대란은 다 떨어졌나요?"},
+  {s:"B",en:"Let me check the back for you.",ko:"창고 확인해볼게요."},
+  {s:"A",en:"That would be great, thanks.",ko:"그래주시면 감사하죠."},
+  {s:"B",en:"Here you go, last carton.",ko:"여기요, 마지막 한 판이에요."},
+  {s:"A",en:"Perfect timing. Thank you so much.",ko:"타이밍 좋네요. 정말 감사해요."},
+  {s:"B",en:"Happy to help.",ko:"도와드려 기뻐요."},
+ ]},
+ {t:"계산대에서",lines:[
+  {s:"A",en:"Did you find everything okay?",ko:"필요한 거 다 찾으셨어요?"},
+  {s:"B",en:"Yes, thanks. Oh, do you take coupons?",ko:"네, 고마워요. 아, 쿠폰 받아요?"},
+  {s:"A",en:"We do. Just hand them over.",ko:"받아요. 건네주세요."},
+  {s:"B",en:"Here are two of them.",ko:"여기 두 장이요."},
+  {s:"A",en:"Your total comes to thirty-two dollars.",ko:"총 32달러입니다."},
+  {s:"B",en:"Can I pay with my phone?",ko:"폰으로 결제돼요?"},
+  {s:"A",en:"Sure, just tap right here.",ko:"네, 여기에 대주세요."},
+  {s:"B",en:"Do I need a bag?",ko:"봉투 필요해요?"},
+  {s:"A",en:"It's ten cents each. How many?",ko:"하나에 10센트예요. 몇 개요?"},
+  {s:"B",en:"Two, please.",ko:"두 개 주세요."},
+ ]},
+]},
+{id:"restaurant",emoji:"🍽️",title:"식당",desc:"착석·주문·계산",dialogs:[
+ {t:"자리 안내",lines:[
+  {s:"A",en:"Hi, do you have a table for two?",ko:"안녕하세요, 두 명 자리 있나요?"},
+  {s:"B",en:"Do you have a reservation?",ko:"예약하셨어요?"},
+  {s:"A",en:"No, we don't. Is that okay?",ko:"아니요. 괜찮을까요?"},
+  {s:"B",en:"It's about a fifteen-minute wait.",ko:"15분 정도 기다리셔야 해요."},
+  {s:"A",en:"That's fine. We'll wait.",ko:"괜찮아요. 기다릴게요."},
+  {s:"B",en:"Can I get a name?",ko:"성함 알려주시겠어요?"},
+  {s:"A",en:"It's under Chan.",ko:"찬으로 해주세요."},
+  {s:"B",en:"Great, I'll call you shortly.",ko:"네, 곧 불러드릴게요."},
+  {s:"A",en:"Thanks. Can we wait at the bar?",ko:"감사해요. 바에서 기다려도 돼요?"},
+  {s:"B",en:"Absolutely, go right ahead.",ko:"그럼요, 그러세요."},
+ ]},
+ {t:"주문하기",lines:[
+  {s:"A",en:"Are you ready to order?",ko:"주문하시겠어요?"},
+  {s:"B",en:"Yes. What do you recommend?",ko:"네. 뭐가 맛있어요?"},
+  {s:"A",en:"The grilled salmon is very popular.",ko:"구운 연어가 아주 인기예요."},
+  {s:"B",en:"Sounds good. I'll have that.",ko:"좋네요. 그걸로 할게요."},
+  {s:"A",en:"And for you?",ko:"손님은요?"},
+  {s:"C",en:"I'll go with the steak, medium rare.",ko:"스테이크 미디엄 레어로 할게요."},
+  {s:"A",en:"Any sides with that?",ko:"사이드는요?"},
+  {s:"C",en:"Mashed potatoes, please.",ko:"으깬 감자 주세요."},
+  {s:"A",en:"Great choices. Anything to drink?",ko:"좋은 선택이세요. 음료는요?"},
+  {s:"B",en:"Just water for now, thanks.",ko:"일단 물만 주세요, 감사해요."},
+ ]},
+ {t:"계산하기",lines:[
+  {s:"A",en:"Can we get the check, please?",ko:"계산서 주시겠어요?"},
+  {s:"B",en:"Of course. Was everything okay?",ko:"그럼요. 다 괜찮으셨어요?"},
+  {s:"A",en:"It was delicious, thank you.",ko:"맛있었어요, 감사합니다."},
+  {s:"B",en:"I'm glad. Here's your check.",ko:"다행이네요. 계산서 여기요."},
+  {s:"A",en:"Can we split it?",ko:"나눠서 계산돼요?"},
+  {s:"B",en:"Sure, two cards?",ko:"네, 카드 두 개요?"},
+  {s:"A",en:"Yes, please. And is tip included?",ko:"네. 팁 포함인가요?"},
+  {s:"B",en:"No, it's not.",ko:"아니요, 안 됐어요."},
+  {s:"A",en:"Okay, we'll add it.",ko:"알겠어요, 추가할게요."},
+  {s:"B",en:"Thank you, come again!",ko:"감사합니다, 또 오세요!"},
+ ]},
+]},
+{id:"clinic",emoji:"🏥",title:"병원·약국",desc:"접수·진료·약 받기",dialogs:[
+ {t:"접수",lines:[
+  {s:"A",en:"Hi, I have an appointment at three.",ko:"안녕하세요, 3시에 예약했어요."},
+  {s:"B",en:"Can I have your name and date of birth?",ko:"성함과 생년월일 알려주시겠어요?"},
+  {s:"A",en:"Chan, March fifth.",ko:"찬, 3월 5일이요."},
+  {s:"B",en:"Is this your first visit?",ko:"처음 오시는 건가요?"},
+  {s:"A",en:"Yes, it is.",ko:"네, 맞아요."},
+  {s:"B",en:"Please fill out this form.",ko:"이 양식 작성해 주세요."},
+  {s:"A",en:"Sure. Do you need my insurance card?",ko:"네. 보험 카드 필요해요?"},
+  {s:"B",en:"Yes, and a photo ID.",ko:"네, 신분증도요."},
+  {s:"A",en:"Here you go.",ko:"여기요."},
+  {s:"B",en:"Thank you. Have a seat, we'll call you.",ko:"감사해요. 앉아 계시면 불러드릴게요."},
+ ]},
+ {t:"진료",lines:[
+  {s:"A",en:"What brings you in today?",ko:"오늘 어디가 불편해서 오셨어요?"},
+  {s:"B",en:"I've had a sore throat for a few days.",ko:"며칠째 목이 아파요."},
+  {s:"A",en:"Any fever or cough?",ko:"열이나 기침은요?"},
+  {s:"B",en:"A mild fever, and a bit of a cough.",ko:"미열이 있고 기침도 조금요."},
+  {s:"A",en:"Let me take a look. Open wide.",ko:"한번 볼게요. 입 크게 벌리세요."},
+  {s:"B",en:"Is it serious?",ko:"심각한가요?"},
+  {s:"A",en:"It looks like a cold. Get plenty of rest.",ko:"감기 같아요. 푹 쉬세요."},
+  {s:"B",en:"Should I take anything?",ko:"약 먹어야 해요?"},
+  {s:"A",en:"I'll write you a prescription.",ko:"처방전 써드릴게요."},
+  {s:"B",en:"Thank you, doctor.",ko:"감사합니다, 선생님."},
+ ]},
+ {t:"약국에서",lines:[
+  {s:"A",en:"Hi, I'm picking up a prescription.",ko:"안녕하세요, 처방약 받으러 왔어요."},
+  {s:"B",en:"Name, please?",ko:"성함이요?"},
+  {s:"A",en:"It's under Chan.",ko:"찬이요."},
+  {s:"B",en:"Here it is. Take one twice a day with food.",ko:"여기요. 하루 두 번 식후에 한 알씩 드세요."},
+  {s:"A",en:"Any side effects I should know about?",ko:"알아둘 부작용 있어요?"},
+  {s:"B",en:"It might make you a little drowsy.",ko:"조금 졸릴 수 있어요."},
+  {s:"A",en:"Good to know. How much is it?",ko:"알겠어요. 얼마예요?"},
+  {s:"B",en:"With insurance, it's eight dollars.",ko:"보험 적용하면 8달러예요."},
+  {s:"A",en:"Great. Here you go.",ko:"좋아요. 여기요."},
+  {s:"B",en:"Feel better soon!",ko:"빨리 나으세요!"},
+ ]},
+]},
+{id:"airport",emoji:"✈️",title:"공항",desc:"체크인·보안·탑승구",dialogs:[
+ {t:"체크인",lines:[
+  {s:"A",en:"Good morning. May I see your passport?",ko:"안녕하세요. 여권 보여주시겠어요?"},
+  {s:"B",en:"Sure, here you go.",ko:"네, 여기요."},
+  {s:"A",en:"Are you checking any bags?",ko:"부칠 짐 있으세요?"},
+  {s:"B",en:"Just one.",ko:"하나요."},
+  {s:"A",en:"Please place it on the scale.",ko:"저울에 올려주세요."},
+  {s:"B",en:"Is it under the weight limit?",ko:"무게 제한 안 넘었어요?"},
+  {s:"A",en:"You're fine. Window or aisle?",ko:"괜찮아요. 창가요, 통로요?"},
+  {s:"B",en:"Aisle, please.",ko:"통로로 주세요."},
+  {s:"A",en:"Here's your boarding pass. Gate twelve.",ko:"탑승권이요. 12번 게이트예요."},
+  {s:"B",en:"Thank you. What time does boarding start?",ko:"감사해요. 탑승 몇 시에 시작해요?"},
+ ]},
+ {t:"보안검색",lines:[
+  {s:"A",en:"Please take off your shoes and belt.",ko:"신발과 벨트를 벗어주세요."},
+  {s:"B",en:"Do I need to take out my laptop?",ko:"노트북 꺼내야 해요?"},
+  {s:"A",en:"Yes, in a separate tray.",ko:"네, 별도 바구니에요."},
+  {s:"B",en:"Okay. What about my phone?",ko:"알겠어요. 폰은요?"},
+  {s:"A",en:"That can stay in your bag.",ko:"가방에 둬도 돼요."},
+  {s:"B",en:"Got it.",ko:"알겠어요."},
+  {s:"A",en:"Step through, please.",ko:"통과해 주세요."},
+  {s:"B",en:"Did it beep?",ko:"삑 소리 났어요?"},
+  {s:"A",en:"No, you're good. Grab your things.",ko:"아니요, 됐어요. 짐 챙기세요."},
+  {s:"B",en:"Thanks.",ko:"감사해요."},
+ ]},
+ {t:"탑승구·지연",lines:[
+  {s:"A",en:"Excuse me, is this the gate for flight 207?",ko:"저기요, 여기가 207편 게이트예요?"},
+  {s:"B",en:"It is, but the flight's delayed.",ko:"맞아요, 근데 항공편이 지연됐어요."},
+  {s:"A",en:"Oh no, how long?",ko:"이런, 얼마나요?"},
+  {s:"B",en:"About forty minutes.",ko:"40분 정도요."},
+  {s:"A",en:"Will I still make my connection?",ko:"환승 비행기 탈 수 있을까요?"},
+  {s:"B",en:"It should be fine, but check with the desk.",ko:"괜찮을 거예요, 그래도 데스크에 확인하세요."},
+  {s:"A",en:"Where can I grab a quick bite?",ko:"간단히 먹을 데 어디 있어요?"},
+  {s:"B",en:"There's a café just around the corner.",ko:"모퉁이 돌면 카페가 있어요."},
+  {s:"A",en:"Perfect, thanks for your help.",ko:"좋아요, 도움 감사해요."},
+  {s:"B",en:"No problem. Safe travels.",ko:"별말씀을요. 안전한 여행 되세요."},
+ ]},
+]},
+{id:"work",emoji:"💼",title:"회사·회의",desc:"회의·잡담·도움 요청",dialogs:[
+ {t:"회의 시작",lines:[
+  {s:"A",en:"Thanks everyone for joining. Let's get started.",ko:"참석해줘서 고마워요. 시작합시다."},
+  {s:"B",en:"Can everyone see my screen?",ko:"제 화면 다 보이시나요?"},
+  {s:"A",en:"Yes, it's coming through.",ko:"네, 잘 보여요."},
+  {s:"B",en:"Great. Let's go over the agenda.",ko:"좋아요. 안건을 살펴볼게요."},
+  {s:"A",en:"First, where are we on the project?",ko:"먼저, 프로젝트 진행 상황은요?"},
+  {s:"C",en:"We're a little behind, but catching up.",ko:"조금 뒤처졌지만 따라잡는 중이에요."},
+  {s:"A",en:"What's holding us up?",ko:"뭐가 발목을 잡고 있죠?"},
+  {s:"C",en:"We're waiting on the design team.",ko:"디자인 팀을 기다리고 있어요."},
+  {s:"A",en:"Okay, let's follow up with them today.",ko:"좋아요, 오늘 그쪽에 다시 연락합시다."},
+  {s:"B",en:"I'll send them a reminder after this.",ko:"끝나고 제가 리마인더 보낼게요."},
+ ]},
+ {t:"동료와 잡담",lines:[
+  {s:"A",en:"Morning! How was your weekend?",ko:"좋은 아침! 주말 어땠어요?"},
+  {s:"B",en:"Pretty relaxing. How about yours?",ko:"꽤 푹 쉬었어요. 그쪽은요?"},
+  {s:"A",en:"Busy, but good. Did you finish the report?",ko:"바빴지만 좋았어요. 보고서 끝냈어요?"},
+  {s:"B",en:"Almost. I'll send it over by noon.",ko:"거의요. 정오까지 보낼게요."},
+  {s:"A",en:"No rush. Coffee first?",ko:"안 급해요. 커피부터?"},
+  {s:"B",en:"Definitely. I haven't woken up yet.",ko:"당연하죠. 아직 잠이 안 깼어요."},
+  {s:"A",en:"Same. Mondays are rough.",ko:"저도요. 월요일은 힘들어요."},
+  {s:"B",en:"Tell me about it.",ko:"내 말이요."},
+  {s:"A",en:"Let's grab a cup before the standup.",ko:"스탠드업 전에 한 잔 합시다."},
+  {s:"B",en:"Lead the way.",ko:"앞장서세요."},
+ ]},
+ {t:"도움 요청",lines:[
+  {s:"A",en:"Hey, do you have a second?",ko:"저기, 잠깐 시간 돼요?"},
+  {s:"B",en:"Sure, what's up?",ko:"그럼요, 무슨 일이에요?"},
+  {s:"A",en:"I'm stuck on this spreadsheet.",ko:"이 스프레드시트에서 막혔어요."},
+  {s:"B",en:"Let me take a look. What's the issue?",ko:"한번 볼게요. 뭐가 문제예요?"},
+  {s:"A",en:"The formula keeps giving me an error.",ko:"수식이 자꾸 오류가 나요."},
+  {s:"B",en:"Ah, you're missing a bracket here.",ko:"아, 여기 괄호가 빠졌네요."},
+  {s:"A",en:"Oh, that's it. Thank you so much.",ko:"아, 그거였군요. 정말 감사해요."},
+  {s:"B",en:"No problem. Happy to help.",ko:"별말씀을요. 도와드려 기뻐요."},
+  {s:"A",en:"I owe you one.",ko:"신세 졌네요."},
+  {s:"B",en:"Don't mention it.",ko:"별것 아니에요."},
+ ]},
+]},
+];
+let Shadow=null;          // {id, di, idx, playing}
+let shadowHideKo=false;
+function curScene(){return SCENES.find(s=>s.id===Shadow.id);}
+function curDialog(){return curScene().dialogs[Shadow.di];}
+function renderShadow(){
+  if(!Shadow){
+    let totalD=SCENES.reduce((a,s)=>a+s.dialogs.length,0);
+    let h=`<div class="card"><b>🎤 쉐도잉</b><div class="muted small" style="margin-top:6px">실제 일상 대화를 듣고 <b>똑같이 따라 말하기</b>. ${SCENES.length}개 장면 · ${totalD}개 대화. 발음 엔진·속도·호주 발음은 ⚙️설정을 그대로 따릅니다.</div></div>
+    <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))">`;
+    SCENES.forEach(s=>{h+=`<div class="vchip" style="flex-direction:column;align-items:flex-start;padding:14px" onclick="openScene('${s.id}')"><div style="font-size:26px">${s.emoji}</div><div class="vw" style="font-size:16px;margin-top:4px">${esc(s.title)}</div><div class="vm">${esc(s.desc)} · 대화 ${s.dialogs.length}개</div></div>`;});
+    h+=`</div>`;
+    return h;
+  }
+  const sc=curScene();
+  if(Shadow.di==null){
+    let h=`<div class="card"><div class="row" style="justify-content:space-between"><b>${sc.emoji} ${esc(sc.title)}</b><button class="btn ghost small" onclick="closeScene()">← 장면 목록</button></div><div class="muted small" style="margin-top:6px">대화를 골라 쉐도잉하세요.</div></div>`;
+    sc.dialogs.forEach((d,i)=>{h+=`<div class="card vchip" style="cursor:pointer" onclick="openDialog(${i})"><div><span class="vw" style="font-size:16px">${i+1}. ${esc(d.t)}</span><div class="vm">${d.lines.length}문장</div></div><span class="btn pri small">▶ 시작</span></div>`;});
+    return h;
+  }
+  const dl=curDialog();
+  let h=`<div class="card">
+    <div class="row" style="justify-content:space-between"><b>${sc.emoji} ${esc(sc.title)} <span class="muted" style="font-weight:400">· ${esc(dl.t)}</span></b><button class="btn ghost small" onclick="backToDialogs()">← 대화 목록</button></div>
+    <div class="row" style="margin-top:10px;gap:8px;align-items:center">
+      <button class="btn pri" onclick="${Shadow.playing?'stopShadow()':'playShadow()'}">${Shadow.playing?'⏸ 정지':'▶ 전체 재생'}</button>
+      <button class="btn small" onclick="toggleHideKo()">${shadowHideKo?'한글 보기':'한글 가리기'}</button>
+    </div>
+    <div class="row" style="margin-top:10px;gap:10px;align-items:center">
+      <span class="muted small" id="srl" style="min-width:62px;white-space:nowrap">속도 ${(S.rate||0.9).toFixed(2)}</span>
+      <input type="range" min="0.6" max="1.1" step="0.05" value="${S.rate||0.9}" style="flex:1" oninput="S.rate=parseFloat(this.value);save();document.getElementById('srl').textContent='속도 '+S.rate.toFixed(2)">
+    </div>
+    <div class="muted small" style="margin-top:8px">줄을 <b>탭</b>하면 그 문장만 들립니다. <b>전체 재생</b>은 한 줄 듣기 → <b>따라 말할 시간</b> → 다음 줄 자동 진행.</div>
+  </div>
+  <div class="card">`;
+  dl.lines.forEach((ln,i)=>{
+    h+=`<div class="sline" id="sl_${i}" onclick="playOne(${i})">
+      <div><span class="spk ${ln.s}">${ln.s}</span><b class="en">${esc(ln.en)}</b> ${speakBtn(ln.en)}</div>
+      <div class="ko" style="margin-left:31px;${shadowHideKo?'display:none':''}">${esc(ln.ko)}</div>
+    </div>`;
+  });
+  h+=`</div>`;
+  return h;
+}
+window.openScene=id=>{Shadow={id:id,di:null,idx:0,playing:false};render();window.scrollTo(0,0);};
+window.openDialog=i=>{Shadow.di=i;Shadow.idx=0;Shadow.playing=false;render();window.scrollTo(0,0);};
+window.backToDialogs=()=>{stopShadowSilent();Shadow.di=null;render();window.scrollTo(0,0);};
+window.closeScene=()=>{stopShadowSilent();Shadow=null;render();};
+window.toggleHideKo=()=>{shadowHideKo=!shadowHideKo;render();};
+function hlLine(i){document.querySelectorAll('.sline').forEach(e=>e.classList.remove('cur'));const el=document.getElementById('sl_'+i);if(el){el.classList.add('cur');el.scrollIntoView({behavior:'smooth',block:'center'});}}
+window.playOne=i=>{stopShadowSilent();hlLine(i);speak(curDialog().lines[i].en);};
+function sleep(ms){return new Promise(r=>setTimeout(r,ms));}
+function repeatGap(text){const w=text.split(/\s+/).length;return Math.max(900,Math.min(5000,Math.round(w*360/(S.rate||0.9))));}
+function stopShadowSilent(){if(Shadow)Shadow.playing=false;try{speechSynthesis.cancel();}catch(e){}try{if(curAudio)curAudio.pause();}catch(e){}}
+window.stopShadow=()=>{stopShadowSilent();render();};
+window.playShadow=async()=>{
+  if(!Shadow||Shadow.di==null)return; Shadow.playing=true; render();
+  const lines=curDialog().lines;
+  for(let i=Shadow.idx;i<lines.length;i++){
+    if(!Shadow.playing)break;
+    Shadow.idx=i; hlLine(i);
+    await speakAsync(lines[i].en);
+    if(!Shadow.playing)break;
+    await sleep(repeatGap(lines[i].en));
+  }
+  if(Shadow&&Shadow.playing){Shadow.playing=false;Shadow.idx=0;render();}
+};
+
+
+/* ============================================================
    데이터 입출력
    ============================================================ */
 window.exportData=()=>{
@@ -1749,6 +2238,7 @@ function render(){
   else if(cur==="deep")h=renderDeep();
   else if(cur==="phrasal")h=renderPhrasal();
   else if(cur==="quiz")h=renderQuiz();
+  else if(cur==="shadow")h=renderShadow();
   else if(cur==="instant")h=renderInstant();
   else if(cur==="wrong")h=renderWrong();
   else if(cur==="settings")h=renderSettings();
